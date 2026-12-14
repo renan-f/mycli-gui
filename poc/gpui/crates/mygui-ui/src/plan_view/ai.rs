@@ -94,9 +94,17 @@ impl PlanView {
 
     fn start_plan_ai_stream(&mut self, runtime: AiRuntime, cx: &mut Context<Self>) {
         let cfg = match runtime.resolve_config() {
-            Ok(Some(cfg)) if !cfg.provider.is_cli() || cfg.provider == mygui_ai::Provider::ClaudeCli => cfg,
+            Ok(Some(cfg))
+                if !cfg.provider.is_cli()
+                    || matches!(cfg.provider, mygui_ai::Provider::ClaudeCli | mygui_ai::Provider::GrokCli) =>
+            {
+                cfg
+            }
             Ok(Some(_)) => {
-                self.plan_ai_failed("Selecione Claude local, um provedor por API ou Ollama em Configurações.", cx);
+                self.plan_ai_failed(
+                    "Selecione Claude local, Grok local, um provedor por API ou Ollama em Configurações.",
+                    cx,
+                );
                 return;
             }
             Ok(None) => {
@@ -232,8 +240,13 @@ impl PlanView {
                 let text = ai.text.lock().map(|t| t.clone()).unwrap_or_default();
                 body = if text.is_empty() {
                     body.child("Preparando análise…")
+                } else if text.trim() == "Analisando…" {
+                    body.child("Analisando…")
                 } else {
-                    body.child(analysis_markdown(text))
+                    // O Grok pode prefixar um aviso de raciocínio só na UI; a resposta final
+                    // (State::Done) usa o texto limpo retornado pelo stream.
+                    let shown = text.strip_prefix("Analisando…\n\n").unwrap_or(text.as_str());
+                    body.child(analysis_markdown(shown.to_string()))
                 };
             }
             State::Failed(error) => {

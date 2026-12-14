@@ -1,8 +1,10 @@
-//! Execução dos CLIs locais de IA (`claude`, `gemini`, `codex`).
+//! Execução dos CLIs locais de IA (`claude`, `gemini`, `codex`, `grok`).
 //!
-//! O prompt vai sempre via `stdin` (nunca em argumentos de linha de comando, para não aparecer no
-//! `ps`) e o processo filho é encerrado imediatamente em qualquer cancelamento ou fechamento
-//! (`Cancel` ou [`close_all`]), garantindo zero processos órfãos.
+//! O prompt nunca vai em `-p`/argv (para não aparecer no `ps`): `claude`/`gemini`/`codex` recebem
+//! via `stdin`; o Grok Build CLI não usa o `stdin` como prompt sozinho, então mandamos
+//! `--prompt-file /dev/stdin` e gravamos o texto no `stdin` (sem arquivo temporário). O processo
+//! filho é encerrado imediatamente em qualquer cancelamento ou fechamento (`Cancel` ou
+//! [`close_all`]), garantindo zero processos órfãos.
 use std::io::{BufRead, BufReader, Read as _, Write};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -185,12 +187,50 @@ pub fn codex_args(model: &str) -> Vec<String> {
     args
 }
 
+/// `--tools ""` no Grok CLI não esvazia a allowlist; a forma confiável é negar as built-ins.
+const GROK_DISALLOWED_TOOLS: &str = concat!(
+    "run_terminal_command,read_file,search_replace,list_dir,grep,todo_write,",
+    "spawn_subagent,search_tool,use_tool,send_feedback,write,exit_plan_mode,",
+    "ask_user_question,web_search,image_gen,image_edit,image_to_video,",
+    "reference_to_video,web_fetch,Delete,Agent"
+);
+
+/// Argumentos do `grok` CLI (Grok Build) em modo headless: sem atualização, sem ferramentas e com
+/// o prompt em `--prompt-file /dev/stdin` (o binário não trata `stdin` sozinho como prompt).
+pub fn grok_args(model: &str) -> Vec<String> {
+    let mut args = vec![
+        "--no-auto-update".into(),
+        "--output-format".into(),
+        "streaming-json".into(),
+        "--disallowed-tools".into(),
+        GROK_DISALLOWED_TOOLS.into(),
+        "--disable-web-search".into(),
+        "--no-subagents".into(),
+        "--no-memory".into(),
+        "--permission-mode".into(),
+        "dontAsk".into(),
+        "--max-turns".into(),
+        "1".into(),
+        "--reasoning-effort".into(),
+        "low".into(),
+        "--prompt-file".into(),
+        "/dev/stdin".into(),
+    ];
+    let model = model.trim();
+    if !model.is_empty() {
+        args.push("-m".into());
+        args.push(model.to_string());
+    }
+    args
+}
+
 /// Argumentos de linha de comando para o provedor CLI configurado.
 pub fn cli_args(provider: Provider, model: &str) -> Vec<String> {
     match provider {
         Provider::ClaudeCli => claude_args(model),
         Provider::GeminiCli => gemini_args(model),
         Provider::CodexCli => codex_args(model),
+        Provider::GrokCli => grok_args(model),
         Provider::Anthropic | Provider::Gemini | Provider::OpenAi | Provider::Ollama => Vec::new(),
     }
 }
@@ -212,6 +252,8 @@ pub enum CliEvent {
     AssistantText(String),
     /// Resposta final (`result`, `is_error == false`).
     ResultText(String),
+    /// Raciocínio intermediário do Grok (`thought`) — não entra na resposta final.
+    Thinking,
     Refusal,
     Error(String),
     Done,
@@ -357,11 +399,50 @@ pub fn parse_codex_stream_json_line(line: &str) -> CliEvent {
     }
 }
 
+/// Interpreta uma linha NDJSON emitida por `grok --output-format streaming-json`.
+pub fn parse_grok_stream_json_line(line: &str) -> CliEvent {
+    let line = line.trim();
+    if line.is_empty() {
+        return CliEvent::Ignore;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return CliEvent::Ignore;
+    };
+    match v["type"].as_str() {
+        Some("text") => match v["data"].as_str().filter(|s| !s.is_empty()) {
+            Some(t) => CliEvent::Delta(t.to_string()),
+            None => CliEvent::Ignore,
+        },
+        Some("thought") => CliEvent::Thinking,
+        Some("error") => {
+            let msg = v["message"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| extract_error(&v))
+                .unwrap_or_else(|| "erro retornado pelo Grok CLI".into());
+            CliEvent::Error(msg)
+        }
+        Some("end") => {
+            if v["stopReason"] == "refusal" {
+                return CliEvent::Refusal;
+            }
+            CliEvent::Done
+        }
+        _ => match extract_error(&v) {
+            Some(msg) => CliEvent::Error(msg),
+            None => CliEvent::Ignore,
+        },
+    }
+}
+
 fn parse_cli_line(provider: Provider, line: &str) -> CliEvent {
     match provider {
         Provider::ClaudeCli => parse_stream_json_line(line),
         Provider::GeminiCli => parse_gemini_stream_json_line(line),
         Provider::CodexCli => parse_codex_stream_json_line(line),
+        Provider::GrokCli => parse_grok_stream_json_line(line),
         Provider::Anthropic | Provider::Gemini | Provider::OpenAi | Provider::Ollama => CliEvent::Ignore,
     }
 }
@@ -445,7 +526,8 @@ fn claude_plan_settings_allowed(settings: &Value) -> bool {
         && settings["effective"]["disableClaudeAiConnectors"] == true
 }
 
-/// Executa `cfg.cli_path` com o prompt em `stdin` e repassa cada pedaço via `on_text`.
+/// Executa `cfg.cli_path` com o prompt em `stdin` (no Grok, via `--prompt-file /dev/stdin`) e
+/// repassa cada pedaço via `on_text`.
 pub(crate) fn stream_cli(
     cfg: &Config,
     prompt: &Prompt,
@@ -458,11 +540,20 @@ pub(crate) fn stream_cli(
     }
     let mut cmd = Command::new(&cfg.cli_path);
     let args = if plan_analysis {
-        assert_eq!(cfg.provider, Provider::ClaudeCli);
-        claude_plan_args(&cfg.model)
+        match cfg.provider {
+            Provider::ClaudeCli => claude_plan_args(&cfg.model),
+            Provider::GrokCli => grok_args(&cfg.model),
+            _ => {
+                debug_assert!(false, "plan_analysis só para ClaudeCli ou GrokCli");
+                return Err(AiError::Server(
+                    "Selecione Claude local, Grok local, um provedor por API ou Ollama para analisar o plano.".into(),
+                ));
+            }
+        }
     } else {
         cli_args(cfg.provider, &cfg.model)
     };
+    let payload = format_prompt(prompt);
     cmd.args(args)
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
@@ -493,10 +584,10 @@ pub(crate) fn stream_cli(
     let mut text = String::new();
     let mut saw_delta = false;
     let mut saw_assistant = false;
+    let mut thinking_hint = false;
     let mut outcome: Result<(), AiError> = Ok(());
     let mut reader = BufReader::new(stdout);
-    let payload = format_prompt(prompt);
-    let payload = if plan_analysis {
+    let payload = if plan_analysis && cfg.provider == Provider::ClaudeCli {
         let input = stdin.as_mut().ok_or_else(|| AiError::Cli("sem entrada padrão no Claude CLI".into()))?;
         if let Err(error) = verify_claude_plan(input, &mut reader, cancel) {
             return Err(if cancel.is_cancelled() { AiError::Cancelled } else { error });
@@ -513,7 +604,9 @@ pub(crate) fn stream_cli(
         payload
     };
     let stdin_thread = thread::spawn(move || {
-        if let Some(mut pipe) = stdin {
+        if let Some(mut pipe) = stdin
+            && !payload.is_empty()
+        {
             _ = pipe.write_all(payload.as_bytes());
             _ = pipe.flush();
         }
@@ -574,6 +667,14 @@ pub(crate) fn stream_cli(
                 }
                 if is_result {
                     break;
+                }
+            }
+            CliEvent::Thinking => {
+                // O Grok pode emitir dezenas de segundos de `thought` antes do primeiro `text`.
+                // Aviso só na UI (não entra no texto final usado por `plan_advice`).
+                if !saw_delta && !thinking_hint {
+                    thinking_hint = true;
+                    on_text("Analisando…\n\n");
                 }
             }
             CliEvent::Done => break,
@@ -756,6 +857,51 @@ mod tests {
                 "-",
             ]
         );
+
+        assert_eq!(
+            grok_args(""),
+            [
+                "--no-auto-update",
+                "--output-format",
+                "streaming-json",
+                "--disallowed-tools",
+                GROK_DISALLOWED_TOOLS,
+                "--disable-web-search",
+                "--no-subagents",
+                "--no-memory",
+                "--permission-mode",
+                "dontAsk",
+                "--max-turns",
+                "1",
+                "--reasoning-effort",
+                "low",
+                "--prompt-file",
+                "/dev/stdin",
+            ]
+        );
+        assert_eq!(
+            grok_args("grok-4"),
+            [
+                "--no-auto-update",
+                "--output-format",
+                "streaming-json",
+                "--disallowed-tools",
+                GROK_DISALLOWED_TOOLS,
+                "--disable-web-search",
+                "--no-subagents",
+                "--no-memory",
+                "--permission-mode",
+                "dontAsk",
+                "--max-turns",
+                "1",
+                "--reasoning-effort",
+                "low",
+                "--prompt-file",
+                "/dev/stdin",
+                "-m",
+                "grok-4",
+            ]
+        );
     }
 
     #[test]
@@ -798,6 +944,22 @@ mod tests {
             CliEvent::Error("não autenticado".into())
         );
         assert_eq!(parse_codex_stream_json_line(r#"{"type":"turn.completed"}"#), CliEvent::Done);
+    }
+
+    #[test]
+    fn parser_do_streaming_json_do_grok_cli() {
+        assert_eq!(parse_grok_stream_json_line(r#"{"type":"thought","data":"pensando"}"#), CliEvent::Thinking);
+        assert_eq!(
+            parse_grok_stream_json_line(r#"{"type":"text","data":"SELECT "}"#),
+            CliEvent::Delta("SELECT ".into())
+        );
+        assert_eq!(parse_grok_stream_json_line(r#"{"type":"text","data":"1;"}"#), CliEvent::Delta("1;".into()));
+        assert_eq!(
+            parse_grok_stream_json_line(r#"{"type":"error","message":"não autenticado"}"#),
+            CliEvent::Error("não autenticado".into())
+        );
+        assert_eq!(parse_grok_stream_json_line(r#"{"type":"end","stopReason":"end_turn"}"#), CliEvent::Done);
+        assert_eq!(parse_grok_stream_json_line(r#"{"type":"end","stopReason":"refusal"}"#), CliEvent::Refusal);
     }
 
     #[test]
@@ -1084,6 +1246,43 @@ mod tests {
             stream_cli(&cdx_err_cfg, &prompt2, &Cancel::new(), false, |_| {}),
             Err(AiError::Server("login expirado".into()))
         );
+
+        // 3. Grok CLI falso: prompt via --prompt-file /dev/stdin, deltas streaming-json sem vazar no argv
+        let grok_args_f = dir.join("grok_args.txt");
+        let grok_script = write_fake_script(
+            "grok_ok.sh",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\n\
+                 prompt_file=\"\"\n\
+                 prev=\"\"\n\
+                 for a in \"$@\"; do\n\
+                   if [ \"$prev\" = \"--prompt-file\" ]; then prompt_file=\"$a\"; fi\n\
+                   prev=\"$a\"\n\
+                 done\n\
+                 test \"$prompt_file\" = \"/dev/stdin\"\n\
+                 grep -q segredo_grok\n\
+                 printf '%s\\n' '{{\"type\":\"thought\",\"data\":\"…\"}}'\n\
+                 printf '%s\\n' '{{\"type\":\"text\",\"data\":\"SELECT \"}}'\n\
+                 printf '%s\\n' '{{\"type\":\"text\",\"data\":\"30;\"}}'\n\
+                 printf '%s\\n' '{{\"type\":\"end\",\"stopReason\":\"end_turn\"}}'",
+                grok_args_f.display()
+            ),
+        );
+        let grok_cfg = cli_cfg_for("grok-cli", &grok_script.to_string_lossy(), "grok-4");
+        let prompt3 = Prompt { system: "SIS".into(), user: "SELEC 30 segredo_grok".into() };
+        let mut grok_parts = vec![];
+        let grok_text =
+            stream_cli(&grok_cfg, &prompt3, &Cancel::new(), false, |t| grok_parts.push(t.to_string())).unwrap();
+        assert_eq!(grok_text, "SELECT 30;");
+        assert_eq!(grok_parts, ["Analisando…\n\n", "SELECT ", "30;"]);
+        let grok_args_got = std::fs::read_to_string(&grok_args_f).unwrap();
+        assert!(grok_args_got.contains("--output-format\nstreaming-json"));
+        assert!(grok_args_got.contains("--no-auto-update"));
+        assert!(grok_args_got.contains("--disallowed-tools\n"));
+        assert!(grok_args_got.contains("--reasoning-effort\nlow"));
+        assert!(grok_args_got.contains("-m\ngrok-4"));
+        assert!(grok_args_got.contains("--prompt-file\n/dev/stdin"));
+        assert!(!grok_args_got.contains("segredo_grok"));
     }
 
     #[test]

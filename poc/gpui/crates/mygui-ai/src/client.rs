@@ -69,7 +69,7 @@ pub fn request_body(cfg: &Config, prompt: &Prompt) -> Value {
                 {"role": "user", "content": prompt.user},
             ],
         }),
-        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli => Value::Null,
+        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::GrokCli => Value::Null,
     }
 }
 
@@ -92,10 +92,10 @@ pub fn stream_plan(
     on_text: impl FnMut(&str),
 ) -> Result<String, AiError> {
     match cfg.provider {
-        Provider::ClaudeCli => stream_cli(cfg, prompt, cancel, true, on_text),
-        Provider::GeminiCli | Provider::CodexCli => {
-            Err(AiError::Server("Selecione Claude local, um provedor por API ou Ollama para analisar o plano.".into()))
-        }
+        Provider::ClaudeCli | Provider::GrokCli => stream_cli(cfg, prompt, cancel, true, on_text),
+        Provider::GeminiCli | Provider::CodexCli => Err(AiError::Server(
+            "Selecione Claude local, Grok local, um provedor por API ou Ollama para analisar o plano.".into(),
+        )),
         _ => stream(cfg, prompt, cancel, on_text),
     }
 }
@@ -129,7 +129,7 @@ pub fn stream(
                 req = req.set("authorization", &format!("Bearer {key}"));
             }
         }
-        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli => unreachable!(),
+        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::GrokCli => unreachable!(),
     }
     let resp = match req.send_string(&request_body(cfg, prompt).to_string()) {
         Ok(r) => r,

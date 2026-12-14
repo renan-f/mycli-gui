@@ -177,7 +177,7 @@ struct CliSpec {
     note: &'static str,
 }
 
-const CLI_SPECS: [CliSpec; 3] = [
+const CLI_SPECS: [CliSpec; 4] = [
     CliSpec {
         provider: Provider::ClaudeCli,
         bin: "claude",
@@ -199,6 +199,13 @@ const CLI_SPECS: [CliSpec; 3] = [
         presets: [("padrão", ""), ("gpt-5-codex", "gpt-5-codex"), ("o4-mini", "o4-mini")],
         note: "Usa a conta autenticada do Codex CLI (OpenAI), sem API Key no app. Prompt via stdin com --sandbox read-only e --ephemeral.",
     },
+    CliSpec {
+        provider: Provider::GrokCli,
+        bin: "grok",
+        model_hint: "padrão do CLI (ou ex.: grok-4, grok-3)",
+        presets: [("padrão", ""), ("grok-4", "grok-4"), ("grok-3", "grok-3")],
+        note: "Usa a conta autenticada do Grok Build CLI (`grok login`), sem API Key no app. Prompt via --prompt-file /dev/stdin e --output-format streaming-json.",
+    },
 ];
 
 fn cli_spec(provider: Provider) -> Option<&'static CliSpec> {
@@ -207,7 +214,7 @@ fn cli_spec(provider: Provider) -> Option<&'static CliSpec> {
 
 const AI_PRIVACY_BULLETS: [&str; 4] = [
     "• Corrigir com IA envia o SQL, o erro do servidor e os nomes e tipos das colunas das tabelas citadas.",
-    "• Analisar com IA (Ctrl+E) usa Claude local sem ferramentas, provedores por API ou Ollama. Envia o SQL original, estimativas e diagnósticos do plano aberto, códigos de aviso, colunas, tipos e índices.",
+    "• Analisar com IA (Ctrl+E) usa Claude ou Grok local sem ferramentas, provedores por API ou Ollama. Envia o SQL original, estimativas e diagnósticos do plano aberto, códigos de aviso, colunas, tipos e índices.",
     "• A análise lê apenas metadados do catálogo. Nenhum resultado de tabela ou credencial da conexão é enviado.",
     "• Você pode revisar as sugestões no editor antes de executá-las.",
 ];
@@ -899,7 +906,7 @@ fn env_key_for(provider: Provider) -> Option<String> {
         Provider::Anthropic => &["MYGUI_AI_KEY", "ANTHROPIC_API_KEY"],
         Provider::Gemini => &["MYGUI_AI_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"],
         Provider::OpenAi => &["MYGUI_AI_KEY"],
-        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::Ollama => &[],
+        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::GrokCli | Provider::Ollama => &[],
     };
     vars.iter().find_map(|k| env_var(k))
 }
@@ -963,7 +970,7 @@ fn validate_draft_fields(settings: &AiSettings) -> Result<(), String> {
             "Informe a URL do Ollama.",
             "Informe o modelo do Ollama (ex.: qwen2.5-coder).",
         ),
-        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli => unreachable!(),
+        Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::GrokCli => unreachable!(),
     }
 }
 
@@ -1048,7 +1055,9 @@ impl Render for SettingsDialog {
                                 .child("Executa localmente pelo Ollama: nada sai da máquina e não usa chave."),
                         )
                         .into_any_element(),
-                    Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli => unreachable!(),
+                    Provider::ClaudeCli | Provider::GeminiCli | Provider::CodexCli | Provider::GrokCli => {
+                        unreachable!()
+                    }
                 }
             }
         };
@@ -1215,7 +1224,7 @@ mod tests {
 
     #[test]
     fn runtime_solicita_cofre_apenas_quando_provedor_usa_chave() {
-        for cli_prov in ["claude-cli", "gemini-cli", "codex-cli"] {
+        for cli_prov in ["claude-cli", "gemini-cli", "codex-cli", "grok-cli"] {
             let rt_cli = AiRuntime::from_doc(&json!({ "ai": { "provider": cli_prov } }));
             assert_eq!(rt_cli.vault_lookup_needed_with(vars(&[])), None);
         }
@@ -1260,7 +1269,9 @@ mod tests {
         };
         assert!(validate_draft_fields(&bad_gemini_url).is_err());
 
-        for cli_choice in [ProviderChoice::ClaudeCli, ProviderChoice::GeminiCli, ProviderChoice::CodexCli] {
+        for cli_choice in
+            [ProviderChoice::ClaudeCli, ProviderChoice::GeminiCli, ProviderChoice::CodexCli, ProviderChoice::GrokCli]
+        {
             let good = AiSettings { provider: cli_choice, ..Default::default() };
             assert!(validate_draft_fields(&good).is_ok());
             let bad_path = AiSettings {
