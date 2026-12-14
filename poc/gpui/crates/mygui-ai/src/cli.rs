@@ -1,11 +1,11 @@
 //! Execução dos CLIs locais de IA (`claude`, `gemini`, `codex`, `grok`).
 //!
 //! O prompt nunca vai em `-p`/argv (para não aparecer no `ps`): `claude`/`gemini`/`codex` recebem
-//! via `stdin`; o Grok Build CLI não lê prompt pelo `stdin`, então usamos `--prompt-file` com um
-//! arquivo temporário apagado ao fim. O processo filho é encerrado imediatamente em qualquer
-//! cancelamento ou fechamento (`Cancel` ou [`close_all`]), garantindo zero processos órfãos.
+//! via `stdin`; o Grok Build CLI não usa o `stdin` como prompt sozinho, então mandamos
+//! `--prompt-file /dev/stdin` e gravamos o texto no `stdin` (sem arquivo temporário). O processo
+//! filho é encerrado imediatamente em qualquer cancelamento ou fechamento (`Cancel` ou
+//! [`close_all`]), garantindo zero processos órfãos.
 use std::io::{BufRead, BufReader, Read as _, Write};
-use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -187,18 +187,34 @@ pub fn codex_args(model: &str) -> Vec<String> {
     args
 }
 
-/// Argumentos do `grok` CLI (Grok Build) em modo headless, sem checar atualização e sem
-/// ferramentas. O caminho do prompt entra depois, via `--prompt-file` (a CLI não lê `stdin`).
+/// `--tools ""` no Grok CLI não esvazia a allowlist; a forma confiável é negar as built-ins.
+const GROK_DISALLOWED_TOOLS: &str = concat!(
+    "run_terminal_command,read_file,search_replace,list_dir,grep,todo_write,",
+    "spawn_subagent,search_tool,use_tool,send_feedback,write,exit_plan_mode,",
+    "ask_user_question,web_search,image_gen,image_edit,image_to_video,",
+    "reference_to_video,web_fetch,Delete,Agent"
+);
+
+/// Argumentos do `grok` CLI (Grok Build) em modo headless: sem atualização, sem ferramentas e com
+/// o prompt em `--prompt-file /dev/stdin` (o binário não trata `stdin` sozinho como prompt).
 pub fn grok_args(model: &str) -> Vec<String> {
     let mut args = vec![
         "--no-auto-update".into(),
         "--output-format".into(),
         "streaming-json".into(),
-        "--tools".into(),
-        String::new(),
         "--disallowed-tools".into(),
-        "Agent".into(),
+        GROK_DISALLOWED_TOOLS.into(),
         "--disable-web-search".into(),
+        "--no-subagents".into(),
+        "--no-memory".into(),
+        "--permission-mode".into(),
+        "dontAsk".into(),
+        "--max-turns".into(),
+        "1".into(),
+        "--reasoning-effort".into(),
+        "low".into(),
+        "--prompt-file".into(),
+        "/dev/stdin".into(),
     ];
     let model = model.trim();
     if !model.is_empty() {
@@ -236,6 +252,8 @@ pub enum CliEvent {
     AssistantText(String),
     /// Resposta final (`result`, `is_error == false`).
     ResultText(String),
+    /// Raciocínio intermediário do Grok (`thought`) — não entra na resposta final.
+    Thinking,
     Refusal,
     Error(String),
     Done,
@@ -395,6 +413,7 @@ pub fn parse_grok_stream_json_line(line: &str) -> CliEvent {
             Some(t) => CliEvent::Delta(t.to_string()),
             None => CliEvent::Ignore,
         },
+        Some("thought") => CliEvent::Thinking,
         Some("error") => {
             let msg = v["message"]
                 .as_str()
@@ -426,27 +445,6 @@ fn parse_cli_line(provider: Provider, line: &str) -> CliEvent {
         Provider::GrokCli => parse_grok_stream_json_line(line),
         Provider::Anthropic | Provider::Gemini | Provider::OpenAi | Provider::Ollama => CliEvent::Ignore,
     }
-}
-
-struct PromptFileGuard(PathBuf);
-
-impl Drop for PromptFileGuard {
-    fn drop(&mut self) {
-        _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn write_prompt_file(contents: &str) -> Result<(PathBuf, PromptFileGuard), AiError> {
-    let dir = std::env::temp_dir().join("mygui-ai-grok-prompts");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| AiError::Cli(format!("não foi possível criar diretório temporário: {e}")))?;
-    let path = dir.join(format!(
-        "prompt-{}-{}.txt",
-        std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
-    ));
-    std::fs::write(&path, contents).map_err(|e| AiError::Cli(format!("não foi possível gravar o prompt: {e}")))?;
-    Ok((path.clone(), PromptFileGuard(path)))
 }
 
 fn assistant_text(v: &Value) -> String {
@@ -528,8 +526,8 @@ fn claude_plan_settings_allowed(settings: &Value) -> bool {
         && settings["effective"]["disableClaudeAiConnectors"] == true
 }
 
-/// Executa `cfg.cli_path` com o prompt em `stdin` (ou `--prompt-file` no Grok) e repassa cada
-/// pedaço via `on_text`.
+/// Executa `cfg.cli_path` com o prompt em `stdin` (no Grok, via `--prompt-file /dev/stdin`) e
+/// repassa cada pedaço via `on_text`.
 pub(crate) fn stream_cli(
     cfg: &Config,
     prompt: &Prompt,
@@ -541,7 +539,7 @@ pub(crate) fn stream_cli(
         return Err(AiError::Cancelled);
     }
     let mut cmd = Command::new(&cfg.cli_path);
-    let mut args = if plan_analysis {
+    let args = if plan_analysis {
         match cfg.provider {
             Provider::ClaudeCli => claude_plan_args(&cfg.model),
             Provider::GrokCli => grok_args(&cfg.model),
@@ -555,18 +553,7 @@ pub(crate) fn stream_cli(
     } else {
         cli_args(cfg.provider, &cfg.model)
     };
-    let formatted = format_prompt(prompt);
-    let mut prompt_file_guard = None;
-    let payload = if cfg.provider == Provider::GrokCli {
-        let (path, guard) = write_prompt_file(&formatted)?;
-        args.push("--prompt-file".into());
-        args.push(path.to_string_lossy().into_owned());
-        prompt_file_guard = Some(guard);
-        String::new()
-    } else {
-        formatted
-    };
-    let _prompt_file_guard = prompt_file_guard;
+    let payload = format_prompt(prompt);
     cmd.args(args)
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
@@ -597,6 +584,7 @@ pub(crate) fn stream_cli(
     let mut text = String::new();
     let mut saw_delta = false;
     let mut saw_assistant = false;
+    let mut thinking_hint = false;
     let mut outcome: Result<(), AiError> = Ok(());
     let mut reader = BufReader::new(stdout);
     let payload = if plan_analysis && cfg.provider == Provider::ClaudeCli {
@@ -679,6 +667,14 @@ pub(crate) fn stream_cli(
                 }
                 if is_result {
                     break;
+                }
+            }
+            CliEvent::Thinking => {
+                // O Grok pode emitir dezenas de segundos de `thought` antes do primeiro `text`.
+                // Aviso só na UI (não entra no texto final usado por `plan_advice`).
+                if !saw_delta && !thinking_hint {
+                    thinking_hint = true;
+                    on_text("Analisando…\n\n");
                 }
             }
             CliEvent::Done => break,
@@ -868,11 +864,19 @@ mod tests {
                 "--no-auto-update",
                 "--output-format",
                 "streaming-json",
-                "--tools",
-                "",
                 "--disallowed-tools",
-                "Agent",
+                GROK_DISALLOWED_TOOLS,
                 "--disable-web-search",
+                "--no-subagents",
+                "--no-memory",
+                "--permission-mode",
+                "dontAsk",
+                "--max-turns",
+                "1",
+                "--reasoning-effort",
+                "low",
+                "--prompt-file",
+                "/dev/stdin",
             ]
         );
         assert_eq!(
@@ -881,11 +885,19 @@ mod tests {
                 "--no-auto-update",
                 "--output-format",
                 "streaming-json",
-                "--tools",
-                "",
                 "--disallowed-tools",
-                "Agent",
+                GROK_DISALLOWED_TOOLS,
                 "--disable-web-search",
+                "--no-subagents",
+                "--no-memory",
+                "--permission-mode",
+                "dontAsk",
+                "--max-turns",
+                "1",
+                "--reasoning-effort",
+                "low",
+                "--prompt-file",
+                "/dev/stdin",
                 "-m",
                 "grok-4",
             ]
@@ -936,7 +948,7 @@ mod tests {
 
     #[test]
     fn parser_do_streaming_json_do_grok_cli() {
-        assert_eq!(parse_grok_stream_json_line(r#"{"type":"thought","data":"pensando"}"#), CliEvent::Ignore);
+        assert_eq!(parse_grok_stream_json_line(r#"{"type":"thought","data":"pensando"}"#), CliEvent::Thinking);
         assert_eq!(
             parse_grok_stream_json_line(r#"{"type":"text","data":"SELECT "}"#),
             CliEvent::Delta("SELECT ".into())
@@ -1235,7 +1247,7 @@ mod tests {
             Err(AiError::Server("login expirado".into()))
         );
 
-        // 3. Grok CLI falso: prompt via --prompt-file, deltas streaming-json sem vazar no argv
+        // 3. Grok CLI falso: prompt via --prompt-file /dev/stdin, deltas streaming-json sem vazar no argv
         let grok_args_f = dir.join("grok_args.txt");
         let grok_script = write_fake_script(
             "grok_ok.sh",
@@ -1247,7 +1259,8 @@ mod tests {
                    if [ \"$prev\" = \"--prompt-file\" ]; then prompt_file=\"$a\"; fi\n\
                    prev=\"$a\"\n\
                  done\n\
-                 test -n \"$prompt_file\" && grep -q segredo_grok \"$prompt_file\"\n\
+                 test \"$prompt_file\" = \"/dev/stdin\"\n\
+                 grep -q segredo_grok\n\
                  printf '%s\\n' '{{\"type\":\"thought\",\"data\":\"…\"}}'\n\
                  printf '%s\\n' '{{\"type\":\"text\",\"data\":\"SELECT \"}}'\n\
                  printf '%s\\n' '{{\"type\":\"text\",\"data\":\"30;\"}}'\n\
@@ -1261,13 +1274,14 @@ mod tests {
         let grok_text =
             stream_cli(&grok_cfg, &prompt3, &Cancel::new(), false, |t| grok_parts.push(t.to_string())).unwrap();
         assert_eq!(grok_text, "SELECT 30;");
-        assert_eq!(grok_parts, ["SELECT ", "30;"]);
+        assert_eq!(grok_parts, ["Analisando…\n\n", "SELECT ", "30;"]);
         let grok_args_got = std::fs::read_to_string(&grok_args_f).unwrap();
         assert!(grok_args_got.contains("--output-format\nstreaming-json"));
         assert!(grok_args_got.contains("--no-auto-update"));
-        assert!(grok_args_got.contains("--tools\n\n"));
+        assert!(grok_args_got.contains("--disallowed-tools\n"));
+        assert!(grok_args_got.contains("--reasoning-effort\nlow"));
         assert!(grok_args_got.contains("-m\ngrok-4"));
-        assert!(grok_args_got.contains("--prompt-file\n"));
+        assert!(grok_args_got.contains("--prompt-file\n/dev/stdin"));
         assert!(!grok_args_got.contains("segredo_grok"));
     }
 

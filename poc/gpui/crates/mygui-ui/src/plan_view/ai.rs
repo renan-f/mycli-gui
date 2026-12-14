@@ -240,8 +240,13 @@ impl PlanView {
                 let text = ai.text.lock().map(|t| t.clone()).unwrap_or_default();
                 body = if text.is_empty() {
                     body.child("Preparando análise…")
+                } else if text.trim() == "Analisando…" {
+                    body.child("Analisando…")
                 } else {
-                    body.child(analysis_markdown(text))
+                    // O Grok pode prefixar um aviso de raciocínio só na UI; a resposta final
+                    // (State::Done) usa o texto limpo retornado pelo stream.
+                    let shown = text.strip_prefix("Analisando…\n\n").unwrap_or(text.as_str());
+                    body.child(analysis_markdown(shown.to_string()))
                 };
             }
             State::Failed(error) => {

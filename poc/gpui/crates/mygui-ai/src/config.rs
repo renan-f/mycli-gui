@@ -28,7 +28,7 @@ pub enum Provider {
     GeminiCli,
     /// OpenAI Codex CLI local (`codex exec --json --sandbox read-only … -`): usa a autenticação local.
     CodexCli,
-    /// Grok Build CLI local (`grok --prompt-file … --output-format streaming-json`): usa a autenticação local.
+    /// Grok Build CLI local (`grok --prompt-file /dev/stdin --output-format streaming-json`): usa a autenticação local.
     GrokCli,
     /// API Messages da Anthropic (`x-api-key`, eventos `content_block_delta`).
     Anthropic,

@@ -204,7 +204,7 @@ const CLI_SPECS: [CliSpec; 4] = [
         bin: "grok",
         model_hint: "padrão do CLI (ou ex.: grok-4, grok-3)",
         presets: [("padrão", ""), ("grok-4", "grok-4"), ("grok-3", "grok-3")],
-        note: "Usa a conta autenticada do Grok Build CLI (`grok login`), sem API Key no app. Prompt via --prompt-file, --tools \"\" e --output-format streaming-json.",
+        note: "Usa a conta autenticada do Grok Build CLI (`grok login`), sem API Key no app. Prompt via --prompt-file /dev/stdin e --output-format streaming-json.",
     },
 ];
 
