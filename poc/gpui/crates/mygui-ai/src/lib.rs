@@ -3,9 +3,9 @@
 //! - **Desligado até configurar**: sem configuração não há botão, rede, processo nem custo.
 //! - **Só o schema sai daqui**: nomes e tipos das colunas das tabelas citadas, o SQL e a
 //!   mensagem de erro. Linhas de resultado nunca são enviadas.
-//! - **Claude local (CLI) ou HTTPS direto** (API Messages da Anthropic, ou endpoint compatível
-//!   com OpenAI / Ollama local), com streaming; sem SDK. A resposta só vira sugestão: nada é
-//!   executado sozinho.
+//! - **CLI local (Claude / Gemini / Codex / Grok) ou HTTPS direto** (API Messages da Anthropic,
+//!   ou endpoint compatível com OpenAI / Ollama local), com streaming; sem SDK. A resposta só
+//!   vira sugestão: nada é executado sozinho.
 mod cli;
 mod client;
 mod config;
@@ -15,8 +15,8 @@ mod prompt;
 mod sse;
 
 pub use cli::{
-    Cancel, CliEvent, claude_args, cli_args, close_all, codex_args, gemini_args, parse_codex_stream_json_line,
-    parse_gemini_stream_json_line, parse_stream_json_line,
+    Cancel, CliEvent, claude_args, cli_args, close_all, codex_args, gemini_args, grok_args,
+    parse_codex_stream_json_line, parse_gemini_stream_json_line, parse_grok_stream_json_line, parse_stream_json_line,
 };
 pub use client::{AiError, request_body, stream, stream_plan};
 pub use config::{
