@@ -94,9 +94,17 @@ impl PlanView {
 
     fn start_plan_ai_stream(&mut self, runtime: AiRuntime, cx: &mut Context<Self>) {
         let cfg = match runtime.resolve_config() {
-            Ok(Some(cfg)) if !cfg.provider.is_cli() || cfg.provider == mygui_ai::Provider::ClaudeCli => cfg,
+            Ok(Some(cfg))
+                if !cfg.provider.is_cli()
+                    || matches!(cfg.provider, mygui_ai::Provider::ClaudeCli | mygui_ai::Provider::GrokCli) =>
+            {
+                cfg
+            }
             Ok(Some(_)) => {
-                self.plan_ai_failed("Selecione Claude local, um provedor por API ou Ollama em Configurações.", cx);
+                self.plan_ai_failed(
+                    "Selecione Claude local, Grok local, um provedor por API ou Ollama em Configurações.",
+                    cx,
+                );
                 return;
             }
             Ok(None) => {
